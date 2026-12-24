@@ -1,0 +1,8 @@
+node_modules/
+dist/
+public/vendor/
+.temp_jobs/
+*.log
+*.bak
+.env*
+GEMINI.md

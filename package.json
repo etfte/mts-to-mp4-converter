@@ -1,0 +1,33 @@
+{
+  "name": "mts-to-mp4-converter",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Веб-конвертер видеофайлов AVCHD (.MTS / .M2TS) в MP4 с поддержкой быстрой перепаковки без потери качества, деинтерлейсинга 1080i и двух движков (FFmpeg Native + WebAssembly)",
+  "scripts": {
+    "postinstall": "node scripts/prepare-assets.mjs",
+    "dev": "node scripts/dev.mjs",
+    "build": "node scripts/prepare-assets.mjs && tsc --noEmit && vite build",
+    "start": "tsx server/index.ts"
+  },
+  "dependencies": {
+    "@ffmpeg/core": "^0.12.10",
+    "@ffmpeg/ffmpeg": "^0.12.15",
+    "@ffmpeg/util": "^0.12.2",
+    "busboy": "^1.6.0",
+    "fflate": "^0.8.2",
+    "lucide-react": "^0.511.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0"
+  },
+  "devDependencies": {
+    "@types/busboy": "^1.5.4",
+    "@types/node": "^22.15.0",
+    "@types/react": "^19.1.2",
+    "@types/react-dom": "^19.1.2",
+    "@vitejs/plugin-react": "^4.4.1",
+    "tsx": "^4.19.4",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5"
+  }
+}
