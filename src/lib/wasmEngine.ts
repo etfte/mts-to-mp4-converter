@@ -1,5 +1,6 @@
 import { FFmpeg, FFFSType } from '@ffmpeg/ffmpeg';
 import { fetchFile, toBlobURL } from '@ffmpeg/util';
+import ChunkWorkerUrl from './ffmpegChunkWorker.ts?worker&url';
 import { buildFfmpegArgs } from './ffmpegArgs.ts';
 import type { ConversionSettings, StreamProbeInfo } from '../types/converter.ts';
 
@@ -7,8 +8,31 @@ let ffmpegInstance: FFmpeg | null = null;
 let loadPromise: Promise<FFmpeg> | null = null;
 
 const CDN_BASE = 'https://unpkg.com/@ffmpeg/core@0.12.10/dist/esm';
+const LARGE_FILE_FASTSTART_LIMIT = 512 * 1024 * 1024; // 512 MB
 
-async function resolveCoreUrls(): Promise<{ coreURL: string; wasmURL: string }> {
+interface ChunkedReadPayload {
+  __chunkedBlobParts: true;
+  parts: Uint8Array[];
+  totalSize: number;
+}
+
+function isChunkedReadPayload(val: unknown): val is ChunkedReadPayload {
+  return (
+    typeof val === 'object' &&
+    val !== null &&
+    '__chunkedBlobParts' in val &&
+    (val as ChunkedReadPayload).__chunkedBlobParts === true &&
+    Array.isArray((val as ChunkedReadPayload).parts)
+  );
+}
+
+async function resolveCoreUrls(): Promise<{
+  classWorkerURL: string;
+  coreURL: string;
+  wasmURL: string;
+}> {
+  const classWorkerURL = new URL(ChunkWorkerUrl, window.location.href).href;
+
   try {
     const baseUrl = new URL(import.meta.env.BASE_URL, window.location.href);
     const localCoreJs = new URL('vendor/ffmpeg/ffmpeg-core.js', baseUrl).href;
@@ -20,7 +44,7 @@ async function resolveCoreUrls(): Promise<{ coreURL: string; wasmURL: string }> 
         toBlobURL(localCoreJs, 'text/javascript'),
         toBlobURL(localCoreWasm, 'application/wasm'),
       ]);
-      return { coreURL, wasmURL };
+      return { classWorkerURL, coreURL, wasmURL };
     }
   } catch {
     // Fallback to CDN
@@ -30,7 +54,7 @@ async function resolveCoreUrls(): Promise<{ coreURL: string; wasmURL: string }> 
     toBlobURL(`${CDN_BASE}/ffmpeg-core.js`, 'text/javascript'),
     toBlobURL(`${CDN_BASE}/ffmpeg-core.wasm`, 'application/wasm'),
   ]);
-  return { coreURL, wasmURL };
+  return { classWorkerURL, coreURL, wasmURL };
 }
 
 export async function ensureWasmFfmpeg(): Promise<FFmpeg> {
@@ -43,8 +67,8 @@ export async function ensureWasmFfmpeg(): Promise<FFmpeg> {
 
   loadPromise = (async () => {
     const ff = new FFmpeg();
-    const { coreURL, wasmURL } = await resolveCoreUrls();
-    await ff.load({ coreURL, wasmURL });
+    const { classWorkerURL, coreURL, wasmURL } = await resolveCoreUrls();
+    await ff.load({ classWorkerURL, coreURL, wasmURL });
     ffmpegInstance = ff;
     return ff;
   })();
@@ -118,7 +142,6 @@ export async function convertMtsWasm(
       callbacks.onProbeEnriched?.({ durationSec: dur });
     }
 
-    // Parse video dimensions & scan order from FFmpeg stream banner
     if (message.includes('Video:')) {
       const dimMatch = message.match(/\b(\d{3,4})x(\d{3,4})\b/);
       const fpsMatch = message.match(/([\d.]+)\s*fps/);
@@ -155,10 +178,13 @@ export async function convertMtsWasm(
   ff.on('log', onLog);
   ff.on('progress', onProgress);
 
-  const mountDir = `/mnt_${Date.now()}`;
-  const outPath = `/out_${Date.now()}.mp4`;
+  const stamp = Date.now();
+  const mountDir = `/mnt_${stamp}`;
+  const outDir = `/out_${stamp}`;
   let mountedWorkerFs = false;
+  let mountedChunkFs = false;
   let inputPath = `${mountDir}/source.mts`;
+  let outPath = `/fallback_${stamp}.mp4`;
 
   const onAbort = () => {
     ff.terminate();
@@ -168,6 +194,7 @@ export async function convertMtsWasm(
   signal.addEventListener('abort', onAbort, { once: true });
 
   try {
+    // 1. Mount input file zero-copy via WORKERFS
     try {
       await ff.createDir(mountDir);
       await ff.mount(
@@ -177,11 +204,29 @@ export async function convertMtsWasm(
       );
       mountedWorkerFs = true;
     } catch {
-      inputPath = `/in_${Date.now()}.mts`;
+      inputPath = `/in_${stamp}.mts`;
       await ff.writeFile(inputPath, await fetchFile(file));
     }
 
-    const args = buildFfmpegArgs(inputPath, outPath, settings, 'wasm');
+    // 2. Mount 16 MB chunked output FS to bypass 2GB/4GB contiguous MEMFS buffer limit
+    try {
+      await ff.createDir(outDir);
+      const ok = await ff.mount('CHUNKFS' as FFFSType, {}, outDir);
+      if (ok) {
+        mountedChunkFs = true;
+        outPath = `${outDir}/output.mp4`;
+      }
+    } catch {
+      mountedChunkFs = false;
+    }
+
+    // For > 512 MB files in single-threaded WASM, avoid second-pass faststart rewrite in RAM
+    const effectiveSettings: ConversionSettings =
+      file.size > LARGE_FILE_FASTSTART_LIMIT && settings.fastStart
+        ? { ...settings, fastStart: false }
+        : settings;
+
+    const args = buildFfmpegArgs(inputPath, outPath, effectiveSettings, 'wasm');
     const exitCode = await ff.exec(args);
 
     if (signal.aborted) {
@@ -192,13 +237,26 @@ export async function convertMtsWasm(
       throw new Error(`Движок WebAssembly завершился с кодом ${exitCode}`);
     }
 
-    const rawData = await ff.readFile(outPath);
-    const bytes =
-      rawData instanceof Uint8Array
-        ? new Uint8Array(rawData)
-        : new TextEncoder().encode(rawData);
+    const rawData: unknown = await ff.readFile(outPath);
 
-    const blob = new Blob([bytes], { type: 'video/mp4' });
+    let blobParts: BlobPart[];
+    if (isChunkedReadPayload(rawData)) {
+      blobParts = rawData.parts.map(
+        (p) => new Uint8Array(p.buffer as ArrayBuffer, p.byteOffset, p.byteLength)
+      );
+    } else if (rawData instanceof Uint8Array) {
+      blobParts = [
+        new Uint8Array(
+          rawData.buffer as ArrayBuffer,
+          rawData.byteOffset,
+          rawData.byteLength
+        ),
+      ];
+    } else {
+      blobParts = [new TextEncoder().encode(String(rawData))];
+    }
+
+    const blob = new Blob(blobParts, { type: 'video/mp4' });
     const url = URL.createObjectURL(blob);
     const elapsedMs = Math.round(performance.now() - startedAt);
 
@@ -215,6 +273,10 @@ export async function convertMtsWasm(
 
     if (ffmpegInstance?.loaded) {
       await ff.deleteFile(outPath).catch(() => undefined);
+      if (mountedChunkFs) {
+        await ff.unmount(outDir).catch(() => undefined);
+        await ff.deleteDir(outDir).catch(() => undefined);
+      }
       if (mountedWorkerFs) {
         await ff.unmount(mountDir).catch(() => undefined);
         await ff.deleteDir(mountDir).catch(() => undefined);
